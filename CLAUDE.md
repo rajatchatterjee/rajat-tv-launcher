@@ -30,8 +30,13 @@ Built to match the "Rajat TV Launcher" UI/UX mockup sheet (8 screens).
 - **Content rows** (`data/ContentRepository.kt`): TMDB `discover` filtered
   by watch provider in region IN (provider IDs matched at runtime by name:
   netflix, amazonprimevideo, hotstar, jiocinema, sonyliv, zee5, appletv,
-  sunnxt → known TV package names). Cached 6 h in SharedPreferences; Coil
-  caches images. OK on a show sends `ACTION_SEARCH` with the title to that
+  sunnxt → known TV package names). India-first: rows are "Trending in
+  India" (`with_origin_country=IN` across your apps), "New on your apps",
+  then "Popular in India on <service>" (2 Indian titles : 1 international).
+  Rebuilt once per local 6-hour slot (00/06/12/18 h) — each slot uses
+  different TMDB pages and a seeded shuffle, so rows + spotlight change.
+  LauncherRoot re-checks every 10 min and MainActivity.onResume checks too
+  (cache stores `slot`; layout signature `v3:`). Coil caches images. OK on a show sends `ACTION_SEARCH` with the title to that
   app (`AppRepository.openTitle`), falling back to just opening the app.
   Key = `TMDB_API_KEY` GitHub Actions secret if set, else `tmdbApiKey` in
   `gradle.properties` (committed) → `BuildConfig.TMDB_API_KEY` (v3 key →
@@ -290,6 +295,14 @@ Built to match the "Rajat TV Launcher" UI/UX mockup sheet (8 screens).
   Silent updates are impossible for a non-system app; one Install press is
   the minimum. The first build containing the updater still has to be
   sideloaded via Downloader.
+
+- **2026-12-12**: Fixed Home shows/banners never changing. Cause: the
+  refresh only ran from `LaunchedEffect(apps)`, i.e. when the installed-app
+  list changed — the launcher process lives for days, so the 6 h expiry was
+  never re-checked. Now a 10-min loop + onResume call `refreshIfDue`, which
+  fetches when the local 6-hour slot changes (Mutex guards double fetches;
+  a failed fetch retries on the next check). Rows made India-first and
+  rotating (see Current state). Mood chips also reshuffle per slot.
 
 ## Known gotchas for future work
 

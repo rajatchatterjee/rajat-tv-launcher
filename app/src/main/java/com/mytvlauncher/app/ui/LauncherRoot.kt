@@ -110,10 +110,18 @@ fun LauncherRoot(
     }
     val weather = rememberWeather(permissionTick)
 
-    // "Popular on Netflix / Prime…" rows (TMDB), refreshed when the installed
-    // apps change or the 6-hour cache expires.
+    // India-first TMDB rows. The launcher can stay open for days, so check every
+    // 10 minutes (and whenever installed apps change); the repository only
+    // fetches when a new 6-hour slot has started or a previous try failed.
     val contentRows by contentRepo.rows.collectAsState()
-    LaunchedEffect(apps) { if (apps.isNotEmpty()) contentRepo.refreshIfDue(apps.map { it.packageName }.toSet()) }
+    val installedPackages = remember(apps) { apps.map { it.packageName }.toSet() }
+    LaunchedEffect(installedPackages) {
+        if (installedPackages.isEmpty()) return@LaunchedEffect
+        while (true) {
+            contentRepo.refreshIfDue(installedPackages)
+            kotlinx.coroutines.delay(10 * 60 * 1000L)
+        }
+    }
     var spotlightBackdrop by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val openTitle: (com.mytvlauncher.app.data.ContentItem) -> Unit = { item ->

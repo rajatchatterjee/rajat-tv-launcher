@@ -8,6 +8,8 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -17,6 +19,8 @@ import java.net.URLEncoder
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
+import kotlin.random.Random
 
 /** One show or film, as shown in the Home spotlight and content rows. */
 data class ContentItem(
@@ -83,8 +87,10 @@ enum class Mood(val label: String, val movie: String, val tv: String?) {
  * TMDB's watch-provider data (sourced from JustWatch) says what streams on
  * each service in India, with real posters and backdrops.
  *
- * Home rows are cached 6 hours in SharedPreferences so they show instantly
- * and work offline (Coil caches the images on disk).
+ * Home rows are cached in SharedPreferences so they show instantly and work
+ * offline (Coil caches the images on disk). They are rebuilt once per local
+ * 6-hour slot (00/06/12/18 h): each slot picks different TMDB pages and a
+ * different shuffle, and Indian-made titles lead every row.
  */
 class ContentRepository(context: Context) {
 
@@ -124,44 +130,90 @@ class ContentRepository(context: Context) {
     private fun installedServices(installed: Set<String>): List<Pair<Service, String>> =
         SERVICES.mapNotNull { s -> s.packages.firstOrNull { it in installed }?.let { s to it } }
 
-    /** Re-fetch when the cache is old or the set of installed streaming apps changed. */
+    private val refreshLock = Mutex()
+
+    /** Index of the current local 6-hour window; a new one means new rows. */
+    private fun slot(now: Long = System.currentTimeMillis()): Long =
+        (now + TimeZone.getDefault().getOffset(now)) / REFRESH_MS
+
+    /** Re-fetch when a new 6-hour slot has started or the installed streaming apps changed. */
     suspend fun refreshIfDue(installed: Set<String>) = withContext(Dispatchers.IO) {
         if (!hasKey) return@withContext
-        val services = installedServices(installed)
-        // "v2" = cache layout with per-item service + New row; bump to force a refetch.
-        val signature = "v2:" + services.joinToString(",") { it.second }
-        val fresh = System.currentTimeMillis() - prefs.getLong("fetched_at", 0) < REFRESH_MS
-        if (fresh && signature == prefs.getString("signature", null) && _rows.value.isNotEmpty()) return@withContext
-        if (services.isEmpty()) { _rows.value = emptyList(); return@withContext }
-        try {
-            val ids = providerIds()
-            val popular = mutableListOf<ContentRow>()
-            val fresh2 = mutableListOf<List<ContentItem>>()
-            for ((svc, pkg) in services) {
+        refreshLock.withLock {
+            val services = installedServices(installed)
+            // "v3" = India-first rotating rows; bump to force a refetch.
+            val signature = "v3:" + services.joinToString(",") { it.second }
+            val slot = slot()
+            val due = slot != prefs.getLong("slot", -1) ||
+                signature != prefs.getString("signature", null) ||
+                _rows.value.isEmpty()
+            if (!due) return@withLock
+            if (services.isEmpty()) { _rows.value = emptyList(); return@withLock }
+            try {
+                val rows = build(services, slot)
+                if (rows.isNotEmpty()) {
+                    _rows.value = rows
+                    writeCache(rows, signature, slot)
+                }
+            } catch (e: Exception) {
+                // Keep whatever is cached; the Home loop tries again in a few minutes.
+            }
+        }
+    }
+
+    private class ServiceContent(val svc: Service, val pkg: String, val indian: List<ContentItem>, val popular: List<ContentItem>, val new: List<ContentItem>)
+
+    private suspend fun build(services: List<Pair<Service, String>>, slot: Long): List<ContentRow> = coroutineScope {
+        val ids = providerIds()
+        // Rotate through TMDB pages so each slot surfaces different titles.
+        val indianPage = 1 + (slot % 3).toInt()
+        val popularPage = 1 + ((slot / 3) % 3).toInt()
+        val india = "&with_origin_country=IN"
+        val from = daysAgo(45)
+        val today = daysAgo(0)
+        val perService = services.map { (svc, pkg) ->
+            async {
                 val p = ids.idsFor(svc)
-                if (p.isEmpty()) continue
-                val items = mixed(p, svc, pkg, movieExtra = "", tvExtra = "")
-                if (items.isNotEmpty()) popular += ContentRow("Popular on ${svc.label}", svc.label, pkg, items)
-                val from = daysAgo(45)
-                val today = daysAgo(0)
-                fresh2 += mixed(
+                if (p.isEmpty()) return@async null
+                val rnd = Random(slot * 31 + svc.key.hashCode())
+                val indian = (mixed(p, svc, pkg, india, india, page = indianPage, minVotes = 5) +
+                    mixed(p, svc, pkg, india, india, page = 1, minVotes = 5))
+                    .distinctBy { it.id }.shuffled(rnd)
+                val popular = mixed(p, svc, pkg, "", "", page = popularPage).shuffled(rnd)
+                val new = mixed(
                     p, svc, pkg,
                     movieExtra = "&primary_release_date.gte=$from&primary_release_date.lte=$today",
                     tvExtra = "&air_date.gte=${daysAgo(10)}&air_date.lte=$today",
                     minVotes = 2
-                ).take(6)
+                ).shuffled(rnd)
+                ServiceContent(svc, pkg, indian, popular, new)
             }
-            val newRow = roundRobin(fresh2).distinctBy { it.id }.take(16)
-            val rows = buildList {
-                if (newRow.isNotEmpty()) add(ContentRow("New on your apps", "", "", newRow))
-                addAll(popular)
-            }
-            if (rows.isNotEmpty()) {
-                _rows.value = rows
-                writeCache(rows, signature)
-            }
-        } catch (e: Exception) {
-            // Keep whatever is cached; try again next resume.
+        }.awaitAll().filterNotNull()
+
+        val rnd = Random(slot)
+        // New titles: Indian ones first, then the rest.
+        val newAll = roundRobin(perService.map { it.new.take(8) }).distinctBy { it.id }
+        val newRow = newAll.sortedByDescending { item -> perService.any { sc -> sc.indian.any { it.id == item.id } } }.take(16)
+        val indiaRow = roundRobin(perService.map { it.indian }).distinctBy { it.id }.shuffled(rnd).take(18)
+        val shown = mutableSetOf<String>()
+        val popularRows = perService.mapNotNull { sc ->
+            // Two Indian titles for every international one.
+            val mix = buildList {
+                val ind = sc.indian.iterator()
+                val pop = sc.popular.iterator()
+                while (ind.hasNext() || pop.hasNext()) {
+                    repeat(2) { if (ind.hasNext()) add(ind.next()) }
+                    if (pop.hasNext()) add(pop.next())
+                }
+            }.distinctBy { it.id }
+            val items = (mix.filter { it.id !in shown } + mix.filter { it.id in shown }).take(16)
+            shown += items.map { it.id }
+            if (items.isEmpty()) null else ContentRow("Popular in India on ${sc.svc.label}", sc.svc.label, sc.pkg, items)
+        }
+        buildList {
+            if (indiaRow.isNotEmpty()) add(ContentRow("Trending in India", "", "", indiaRow))
+            if (newRow.isNotEmpty()) add(ContentRow("New on your apps", "", "", newRow))
+            addAll(popularRows)
         }
     }
 
@@ -169,7 +221,7 @@ class ContentRepository(context: Context) {
     suspend fun mood(mood: Mood, installed: Set<String>): List<ContentItem> = withContext(Dispatchers.IO) {
         if (!hasKey) return@withContext emptyList()
         val services = installedServices(installed)
-        val cacheKey = mood.name + services.joinToString { it.second }
+        val cacheKey = mood.name + slot() + services.joinToString { it.second }
         moodCache[cacheKey]?.let { return@withContext it }
         try {
             val ids = providerIds()
@@ -182,7 +234,7 @@ class ContentRepository(context: Context) {
                     }
                 }.awaitAll()
             }
-            roundRobin(perService).distinctBy { it.id }.take(20).also { moodCache[cacheKey] = it }
+            roundRobin(perService).distinctBy { it.id }.shuffled(Random(slot())).take(20).also { moodCache[cacheKey] = it }
         } catch (e: Exception) { emptyList() }
     }
 
@@ -272,22 +324,22 @@ class ContentRepository(context: Context) {
     }
 
     /** TV and films for one service, interleaved, with backdrops only. */
-    private fun mixed(ids: List<Int>, svc: Service, pkg: String, movieExtra: String, tvExtra: String?, minVotes: Int = 15): List<ContentItem> {
-        val tv = if (tvExtra == null) emptyList() else runCatching { discover("tv", ids, tvExtra, minVotes) }.getOrDefault(emptyList())
-        val movies = runCatching { discover("movie", ids, movieExtra, minVotes) }.getOrDefault(emptyList())
+    private fun mixed(ids: List<Int>, svc: Service, pkg: String, movieExtra: String, tvExtra: String?, minVotes: Int = 15, page: Int = 1): List<ContentItem> {
+        val tv = if (tvExtra == null) emptyList() else runCatching { discover("tv", ids, tvExtra, minVotes, page) }.getOrDefault(emptyList())
+        val movies = runCatching { discover("movie", ids, movieExtra, minVotes, page) }.getOrDefault(emptyList())
         return roundRobin(listOf(tv, movies))
             .filter { it.backdropUrl != null }
             .distinctBy { it.id }
-            .take(16)
+            .take(20)
             .map { it.copy(serviceName = svc.label, packageName = pkg) }
     }
 
-    private fun discover(kind: String, providerIds: List<Int>, extra: String, minVotes: Int): List<ContentItem> {
+    private fun discover(kind: String, providerIds: List<Int>, extra: String, minVotes: Int, page: Int = 1): List<ContentItem> {
         val providers = providerIds.joinToString("%7C") // "|" = any of these
         val json = get(
             "/discover/$kind?watch_region=$REGION&with_watch_providers=$providers" +
                 "&with_watch_monetization_types=flatrate&sort_by=popularity.desc" +
-                "&vote_count.gte=$minVotes&include_adult=false&language=en-US&page=1" + extra
+                "&vote_count.gte=$minVotes&include_adult=false&language=en-US&page=$page" + extra
         )
         val results = json.optJSONArray("results") ?: return emptyList()
         return (0 until results.length()).map { i -> parseItem(results.getJSONObject(i), kind) }
@@ -321,7 +373,7 @@ class ContentRepository(context: Context) {
 
     // ---- Cache ----
 
-    private fun writeCache(rows: List<ContentRow>, signature: String) {
+    private fun writeCache(rows: List<ContentRow>, signature: String, slot: Long) {
         val arr = JSONArray()
         rows.forEach { row ->
             val items = JSONArray()
@@ -334,6 +386,7 @@ class ContentRepository(context: Context) {
             .putString("rows", arr.toString())
             .putString("signature", signature)
             .putLong("fetched_at", System.currentTimeMillis())
+            .putLong("slot", slot)
             .apply()
     }
 

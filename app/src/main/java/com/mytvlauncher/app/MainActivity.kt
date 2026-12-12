@@ -65,7 +65,12 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         // Reload the app list every time we come back — picks up installs,
         // and apps removed through the uninstall dialogs.
-        lifecycleScope.launch { appRepository.refresh() }
+        lifecycleScope.launch {
+            appRepository.refresh()
+            // New 6-hour slot since we were last shown? Fetch fresh India rows now.
+            val installed = appRepository.apps.value.map { it.packageName }.toSet()
+            if (installed.isNotEmpty()) contentRepository.refreshIfDue(installed)
+        }
         // Kids mode: count time spent in the app a kid opened.
         kidsRepository.endSession()
         // Home button override (usage access + overlay): (re)start if allowed.
